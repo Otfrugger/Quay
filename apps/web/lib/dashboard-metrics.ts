@@ -13,6 +13,7 @@
  *    ledger. All-time totals are exact.
  */
 
+import { fromStroops, isValidAmount, toStroops } from "@checkout/core";
 import type { InvoiceStatus, PaymentLink } from "./api";
 
 /** Statuses where the buyer has paid in full, so the money is the seller's. */
@@ -307,4 +308,108 @@ export function setupSteps(input: {
     steps.push({ id: "verify", label: "Verify your identity to cash out", done: input.verification.accepted });
   }
   return steps;
+}
+
+// ── Protected order totals for Dashboard Home (issue 5.80 / #725) ────────────
+
+export interface ProtectedTotalOrderInput {
+  state: "held" | "accepted" | "refunded" | "reclaimed" | "released";
+  amount: string;
+  remaining: string;
+  refundedTotal?: string;
+  releaseAt?: number | null;
+  nearDeadline?: boolean;
+}
+
+export interface ProtectedTotalLinkInput {
+  asset: { code: string };
+  protection?: {
+    orders: ReadonlyArray<ProtectedTotalOrderInput>;
+  } | null;
+}
+
+export interface ProtectedTotals {
+  heldAmount: string;
+  heldCount: number;
+  acceptedAmount: string;
+  acceptedCount: number;
+  soonestReleaseAt: number | null;
+  refundedAmount: string;
+  reclaimedAmount: string;
+  reclaimedCount: number;
+  nearDeadlineCount: number;
+  hasProtectedLink: boolean;
+}
+
+function safeStroops(value?: string): bigint {
+  if (!value || !isValidAmount(value)) return 0n;
+  return toStroops(value);
+}
+
+/**
+ * Sums USDC protected-order totals in integer stroops (never floats).
+ * Duplicates are included in `held` because their money is also held by the
+ * contract. Released money is intentionally NOT counted here (it belongs in
+ * "Received" once the link transitions to `paid`).
+ */
+export function protectedTotals(links: ReadonlyArray<ProtectedTotalLinkInput>): ProtectedTotals {
+  let heldStroops = 0n;
+  let heldCount = 0;
+  let acceptedStroops = 0n;
+  let acceptedCount = 0;
+  let soonestReleaseAt: number | null = null;
+  let refundedStroops = 0n;
+  let reclaimedStroops = 0n;
+  let reclaimedCount = 0;
+  let nearDeadlineCount = 0;
+  let hasProtectedLink = false;
+
+  for (const link of links) {
+    if (!link.protection) continue;
+    hasProtectedLink = true;
+    if (link.asset.code !== "USDC") continue;
+
+    for (const order of link.protection.orders) {
+      if (order.refundedTotal) {
+        refundedStroops += safeStroops(order.refundedTotal);
+      } else {
+        const diff = safeStroops(order.amount) - safeStroops(order.remaining);
+        if (order.state === "refunded") {
+          refundedStroops += safeStroops(order.amount);
+        } else if (order.state === "held" || order.state === "accepted") {
+          if (diff > 0n) refundedStroops += diff;
+        }
+      }
+
+      if (order.state === "held") {
+        heldStroops += safeStroops(order.remaining);
+        heldCount += 1;
+        if (order.nearDeadline) nearDeadlineCount += 1;
+      } else if (order.state === "accepted") {
+        acceptedStroops += safeStroops(order.remaining);
+        acceptedCount += 1;
+        if (typeof order.releaseAt === "number") {
+          if (soonestReleaseAt === null || order.releaseAt < soonestReleaseAt) {
+            soonestReleaseAt = order.releaseAt;
+          }
+        }
+      } else if (order.state === "reclaimed") {
+        reclaimedStroops += safeStroops(order.remaining > "0" ? order.remaining : order.amount);
+        reclaimedCount += 1;
+      }
+    }
+  }
+
+  return {
+    heldAmount: fromStroops(heldStroops),
+    heldCount,
+    acceptedAmount: fromStroops(acceptedStroops),
+    acceptedCount,
+    soonestReleaseAt,
+    refundedAmount: fromStroops(refundedStroops),
+    reclaimedAmount: fromStroops(reclaimedStroops),
+    reclaimedCount,
+    nearDeadlineCount,
+    hasProtectedLink,
+  };
 }
