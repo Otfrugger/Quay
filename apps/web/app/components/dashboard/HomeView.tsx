@@ -10,6 +10,7 @@ import {
   formatFiat,
   formatLinkAmount,
   humanStatus,
+  protectedTotals,
   RANGE_LABEL,
   rangeStart,
   readyToCashOut,
@@ -19,9 +20,11 @@ import {
   CASHABLE_STATUSES,
   PAID_STATUSES,
   type PaymentFilter,
+  type ProtectedTotalLinkInput,
   type RangeKey,
 } from "../../../lib/dashboard-metrics";
-import { OFFRAMP_CURRENCY, OFFRAMP_ENABLED, OFFRAMP_IS_MOCK } from "./config";
+import { OFFRAMP_CURRENCY, OFFRAMP_ENABLED, OFFRAMP_IS_MOCK, PROTECTED_PAYMENTS_ENABLED } from "./config";
+import { ProtectedTotalsCard } from "./ProtectedTotalsCard";
 import { ArrowIcon, CheckIcon, PlusIcon } from "./icons";
 import type { View } from "./Shell";
 
@@ -220,6 +223,45 @@ export default function HomeView(props: Props) {
   const ready = readyToCashOut(links);
   const waiting = awaitingPayment(links);
   const allTime = totalReceived(links);
+  const protectedSummary = useMemo(() => {
+    const inputs: ProtectedTotalLinkInput[] = links.map((l) => {
+      const raw = l as unknown as {
+        protection?: {
+          orders?: Array<{
+            orderId?: string;
+            state: "held" | "accepted" | "refunded" | "reclaimed" | "released";
+            amount: string;
+            remaining: string;
+            releaseAt?: number | null;
+            refundedTotal?: string;
+            nearDeadline?: boolean;
+          }>;
+        } | null;
+        protectionWarnings?: Array<{ orderId: string }>;
+      };
+      if (!raw.protection) return { asset: l.asset, protection: null };
+      const warnings = new Set((raw.protectionWarnings ?? []).map((w) => w.orderId));
+      return {
+        asset: l.asset,
+        protection: {
+          orders: (raw.protection.orders ?? []).map((o) => ({
+            state: o.state,
+            amount: o.amount,
+            remaining: o.remaining,
+            refundedTotal: o.refundedTotal,
+            releaseAt:
+              typeof o.releaseAt === "number"
+                ? o.releaseAt > 1e11
+                  ? Math.floor(o.releaseAt / 1000)
+                  : o.releaseAt
+                : null,
+            nearDeadline: o.nearDeadline ?? (o.orderId ? warnings.has(o.orderId) : false),
+          })),
+        },
+      };
+    });
+    return protectedTotals(inputs);
+  }, [links]);
 
   const hasLinks = links.length > 0;
   const firstLoad = loading && !hasLinks;
@@ -285,6 +327,7 @@ export default function HomeView(props: Props) {
           </section>
 
           <div className="stack">
+            <ProtectedTotalsCard enabled={PROTECTED_PAYMENTS_ENABLED} totals={protectedSummary} />
             <section className="card" aria-labelledby="ready-h">
               <h2 id="ready-h">{OFFRAMP_ENABLED ? "Ready to cash out" : "In your wallet"}</h2>
               {firstLoad ? (
